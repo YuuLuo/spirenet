@@ -159,6 +159,7 @@ class ModelSection:
     fool_mech: bool = False  # zero-init pure-Python Fool mechanism completion module (False = off)
     crystal_mech: bool = False  # zero-init pure-Python Crystal Sphere geometric mechanism module (False = off)
     class_deck_mech: bool = False  # zero-init pure-Python Class & Deck mechanism module (False = off)
+    strategy_mech: bool = False  # zero-init public strategy / firepower / active-cycle module (False = off)
 
     def config(self) -> ModelConfig:
         config = self.override if self.override is not None else PRESETS[self.preset]
@@ -172,6 +173,7 @@ class ModelSection:
         config = dataclasses.replace(config, fool_mech=True) if self.fool_mech else config
         config = dataclasses.replace(config, crystal_mech=True) if self.crystal_mech else config
         config = dataclasses.replace(config, class_deck_mech=True) if self.class_deck_mech else config
+        config = dataclasses.replace(config, strategy_mech=True) if self.strategy_mech else config
         assert self.critic is None or config.critic is None, "model.critic and model.override.critic: set one"
         config = dataclasses.replace(config, critic=self.critic) if self.critic is not None else config
         if self.value_bins != 0:
@@ -378,6 +380,8 @@ class TrainConfig:
     migrate_crystal_mech: bool = False
     # one-time class_deck_mech migration: adds zero-init ClassDeckMechModule weights; cleared in persisted resume config
     migrate_class_deck_mech: bool = False
+    # one-time strategy_mech migration: adds zero-init StrategyMechModule weights; cleared in persisted resume config
+    migrate_strategy_mech: bool = False
 
     @property
     def run_dir(self) -> Path:
@@ -677,6 +681,8 @@ def check_forecast_flags(cfg: TrainConfig) -> None:
         "ppo.crystal_mech_lr_mult != 1.0 requires model.crystal_mech = true"
     assert cfg.ppo.class_deck_mech_lr_mult == 1.0 or cfg.model.config().class_deck_mech, \
         "ppo.class_deck_mech_lr_mult != 1.0 requires model.class_deck_mech = true"
+    assert cfg.ppo.strategy_mech_lr_mult == 1.0 or cfg.model.config().strategy_mech, \
+        "ppo.strategy_mech_lr_mult != 1.0 requires model.strategy_mech = True"
 
 
 def check_plans(cfg: TrainConfig, vocab: Vocab | None = None, catalog: Catalog | None = None) -> PlanLibrary | None:
@@ -762,6 +768,12 @@ def check_random_ban(cfg: TrainConfig) -> None:
 
 def config_dict(cfg: TrainConfig) -> dict[str, Any]:
     d: dict[str, Any] = json.loads(json.dumps(asdict(cfg)))
+    for key, default in (("hp_combat_end_only", False), ("discount_mode", "decision"), ("relic_setup_bonus", 0.0)):
+        if d["rewards"][key] == default:
+            del d["rewards"][key]
+    for key, default in (("lam_bridge", 0.0), ("turn_micro_gae", False)):
+        if d["ppo"]["gae"][key] == default:
+            del d["ppo"]["gae"][key]
     if not cfg.practice.enabled:  # a run without practice has the config.json it had before practice existed
         del d["practice"]
     else:
@@ -845,6 +857,8 @@ def config_dict(cfg: TrainConfig) -> dict[str, Any]:
         del d["model"]["crystal_mech"]
     if not cfg.model.class_deck_mech:
         del d["model"]["class_deck_mech"]
+    if not cfg.model.strategy_mech:
+        del d["model"]["strategy_mech"]
     if cfg.model.override is not None:
         if cfg.model.override.critic is None:
             del d["model"]["override"]["critic"]
@@ -874,6 +888,8 @@ def config_dict(cfg: TrainConfig) -> dict[str, Any]:
             del d["model"]["override"]["crystal_mech"]
         if not getattr(cfg.model.override, "class_deck_mech", False) and "class_deck_mech" in d["model"]["override"]:
             del d["model"]["override"]["class_deck_mech"]
+        if not getattr(cfg.model.override, "strategy_mech", False) and "strategy_mech" in d["model"]["override"]:
+            del d["model"]["override"]["strategy_mech"]
     if not cfg.tokenizer.mask_dominated_potion_discard:
         del d["tokenizer"]["mask_dominated_potion_discard"]
     if not cfg.tokenizer.mask_reward_relic_before_card:
@@ -906,6 +922,8 @@ def config_dict(cfg: TrainConfig) -> dict[str, Any]:
         del d["migrate_crystal_mech"]
     if not cfg.migrate_class_deck_mech:
         del d["migrate_class_deck_mech"]
+    if not cfg.migrate_strategy_mech:
+        del d["migrate_strategy_mech"]
     if not cfg.ppo.plans.on:
         del d["ppo"]["plans"]
     if not cfg.learner.pipeline_prepare:  # a run without the pipelined prepare has the config.json of tree p5
@@ -942,6 +960,10 @@ def config_dict(cfg: TrainConfig) -> dict[str, Any]:
         del d["ppo"]["crystal_mech_lr_mult"]
     if cfg.ppo.class_deck_mech_lr_mult == 1.0:
         del d["ppo"]["class_deck_mech_lr_mult"]
+    if cfg.ppo.strategy_mech_lr_mult == 1.0:
+        del d["ppo"]["strategy_mech_lr_mult"]
+    if cfg.ppo.policy_warmup_updates == 0:
+        del d["ppo"]["policy_warmup_updates"]
     for k, v in _EXIT_CONFIG_DEFAULTS:
         if d["ppo"].get(k) == v:
             del d["ppo"][k]
@@ -1295,6 +1317,7 @@ def actor_main(cfg_d: dict[str, Any], slot: int, incarnation: int, channel: tupl
                                            and cfg.learner.confident_unbiased_mode == "state_only"),
                              critic_k=crit_cfg.draw_k if critic and crit_cfg is not None else 0,
                              record_prog=cfg.ppo.shaping_fade_updates > 0 and cfg.ppo.shaping_end_scale != 1.0,
+                             record_turn=cfg.ppo.gae.turn_micro_gae or cfg.rewards.discount_mode == "turn",
                              barrier=barrier)
         # the seed stream includes the run's start count: a resumed run never replays the episodes of an earlier
         # start (py-review 5.6)
@@ -1523,6 +1546,8 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
         assert resume and src.is_file(), "crystal_mech migration requires an existing resume checkpoint"
     if cfg.migrate_class_deck_mech:
         assert resume and src.is_file(), "class_deck_mech migration requires an existing resume checkpoint"
+    if cfg.migrate_strategy_mech:
+        assert resume and src.is_file(), "strategy_mech migration requires an existing resume checkpoint"
     if resume and src.exists():
         ck_extra = learner.load(src, allow_config_change=cfg.learner.allow_ppo_config_change,
                                 migrate_public_history=cfg.migrate_public_history,
@@ -1538,7 +1563,8 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
                                 migrate_random_ban_input=cfg.migrate_random_ban_input,
                                 migrate_fool_mech=cfg.migrate_fool_mech,
                                 migrate_crystal_mech=cfg.migrate_crystal_mech,
-                                migrate_class_deck_mech=cfg.migrate_class_deck_mech)
+                                migrate_class_deck_mech=cfg.migrate_class_deck_mech,
+                                migrate_strategy_mech=cfg.migrate_strategy_mech)
         # the inputs2 keys are the checkpoint's (older checkpoints: their defaults), or its migration's source state
         # (notes/inputs2/contract.md 1)
         saved_tok = build(TokenizerConfig, ck_extra["tokenizer"])
@@ -2371,7 +2397,7 @@ class Supervisor:
             migrate_rules=False, rules_free=False, reset_seat_symmetry_optimizer=False, migrate_critic=False,
             migrate_plan=False, migrate_structured_obs=False, migrate_public_inputs_v2=False,
             migrate_random_ban_input=False, migrate_fool_mech=False, migrate_crystal_mech=False,
-            migrate_class_deck_mech=False)),
+            migrate_class_deck_mech=False, migrate_strategy_mech=False)),
                                                              indent=1), encoding="utf-8")
         self.metrics = MetricsWriter(self.run_dir / "metrics.jsonl", elapsed_offset=float(state.get("elapsed", 0.0)))
         self.agg = Aggregator(cfg, self.metrics, JsonlWriter(self.run_dir / "episodes.jsonl"),
@@ -2774,6 +2800,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--migrate-class-deck-mech", action="store_true",
                     help="once, with --resume: add zero-init pure-Python ClassDeckMechModule weights "
                          "(model.class_deck_mech = true) and preserve every old weight and Adam state")
+    ap.add_argument("--migrate-strategy-mech", action="store_true",
+                    help="once, with --resume: add zero-init StrategyMechModule weights "
+                         "(model.strategy_mech = true) and preserve every old weight and Adam state")
     ap.add_argument("--reset-seat-symmetry-optimizer", action="store_true",
                     help="with --migrate-seat-symmetry: discard all Adam moments and steps")
     ap.add_argument("--duration", type=float, default=None, help="override duration_s")
@@ -2844,6 +2873,10 @@ def main(argv: list[str] | None = None) -> int:
         if not a.resume or not cfg.model.config().class_deck_mech:
             ap.error("--migrate-class-deck-mech needs --resume and model.class_deck_mech=true")
         cfg = dataclasses.replace(cfg, migrate_class_deck_mech=True)
+    if a.migrate_strategy_mech:
+        if not a.resume or not cfg.model.config().strategy_mech:
+            ap.error("--migrate-strategy-mech needs --resume and model.strategy_mech=true")
+        cfg = dataclasses.replace(cfg, migrate_strategy_mech=True)
     if a.reset_seat_symmetry_optimizer:
         if not a.migrate_seat_symmetry:
             ap.error("--reset-seat-symmetry-optimizer needs --migrate-seat-symmetry")

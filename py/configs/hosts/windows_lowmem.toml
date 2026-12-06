@@ -1,0 +1,11 @@
+# Windows SpireHost with the same low-memory .NET settings as linux_lowmem.toml.
+command = ["{repo}/host/out/bin/SpireHost/release/SpireHost.exe", "--serve"]
+vocab = "{repo}/host/out/bin/SpireHost/release/vocab/vocab.json"
+catalog = "{repo}/host/out/bin/SpireHost/release/vocab/catalog.json"
+
+[env]
+SPIREHOST_GAME_DIR = "{repo}/host/game"
+DOTNET_TC_QuickJit = "0"
+DOTNET_GCConserveMemory = "9"
+DOTNET_EnableDiagnostics = "0"
+DOTNET_PROCESSOR_COUNT = "2"

@@ -124,6 +124,7 @@ from .critic import crit_width, empty_crit, side_batch, truncated
 from .learner import FileWeightSource, WeightSource
 from .metrics import LONG_EPISODE_DECISIONS, ActionStats, EpisodeRecord, StageClock, canonical_lineup, percentiles
 from .model import GraphRunner, PinnedState, SpireNet, import_weights, packed_layout, packed_views
+from .persistent_relics import build_persistent_relic_table
 from .pipes import PipeMux, PosixPipeMux
 from .proto import Frame, ProtocolError, ResetCmd, parse_frame
 from .rewards import Facts, frame_facts
@@ -1489,6 +1490,10 @@ class Actor:
         self.vocab = tokenizer.vocab
         self.source = source
         self.store = store
+        self._persistent_relics = (
+            build_persistent_relic_table(self.vocab, catalog)
+            if store is not None and store.reward_cfg.relic_setup_bonus != 0.0 else None
+        )
         self.on_episode = on_episode
         self.on_decision = on_decision
         self.on_error = on_error
@@ -1587,6 +1592,9 @@ class Actor:
                         [k.idx for k in reversed(kids)], Difficulty(cfg), Controller(q_a, cfg.g_min, cfg.g_max, now),
                         [0] * n, explorer=explorer, skip_key=skip_key, shop_card_keys=shop_card_section_keys(self.vocab),
                         t_table=now)
+
+    def _facts(self, frame: Frame) -> Facts:
+        return frame_facts(frame, self._persistent_relics)
 
     def _sink(self, idx: int) -> Callable[[int, object], None]:
         put = self.q.put
@@ -1813,7 +1821,7 @@ class Actor:
                 fe = env.kid.fight_end
                 assert fe is not None and fe.terminal == 1 and fe.step_id == f.step_id, "a child's TERMINAL without FIGHT_END"
             env.observe_seats(f)
-            facts = frame_facts(f)
+            facts = self._facts(f)
             env.last_facts = facts
             env.auto_steps += f.auto_steps
             env.terminal = f
@@ -1871,7 +1879,7 @@ class Actor:
         seat = int(piles.argmax())
         if piles[seat] <= self.cfg.pile_cap:
             return False
-        facts = frame_facts(f)
+        facts = self._facts(f)
         env.last_facts = facts
         env.last_frame = env.last_combat = env.terminal = f  # the record shows the fight that hit the cap
         result = "pile_cap"
@@ -1974,7 +1982,7 @@ class Actor:
                 env.cycle.observe(frame, samples[i], extra_bans=plan_bans)
         t1 = time.perf_counter_ns()
         clock.add(_ENCODE, t1 - t0)
-        facts = [frame_facts(f) for f in frames]
+        facts = [self._facts(f) for f in frames]
         n_act = np.fromiter((f.n_actions for f in frames), np.int64, len(frames))
         t2 = time.perf_counter_ns()
         clock.add(_FACTS, t2 - t1)
@@ -2815,7 +2823,7 @@ class Actor:
                                   cre[cre[:, CreatureCol.KIND] == CreatureKind.ENEMY, CreatureCol.MODEL_ID].tolist()))
         cls = encounter_class(act + 1, room, second)
         key = f"{act + 1}|{room}|{enemies}" + ("|2" if second else "")
-        return _Fight(key, cls, asc, floor, frame_facts(f).hp_frac)
+        return _Fight(key, cls, asc, floor, self._facts(f).hp_frac)
 
     def _practice_frame(self, env: _Env, f: Frame) -> bool:
         """A decision frame of a practice actor's env. A child: its frames before FIGHT_END are decisions of the
@@ -2850,7 +2858,7 @@ class Actor:
             if kid.game:  # never forks (depth 1)
                 if not inside and not kid.passed:
                     kid.passed = True
-                    kid.post_hp = frame_facts(f).hp_frac
+                    kid.post_hp = self._facts(f).hp_frac
                 return False
             if kid.host_game:  # practice neighbour child (GAME_FLAGS host, fight-only training)
                 if not inside:
@@ -2870,7 +2878,7 @@ class Actor:
         if fight is not None:
             if g[G.IN_COMBAT] == 1 and floor == fight.floor:
                 return False
-            self._fight_close(env, False, max(0.0, fight.hp_in - frame_facts(f).hp_frac))
+            self._fight_close(env, False, max(0.0, fight.hp_in - self._facts(f).hp_frac))
         if g[G.IN_COMBAT] != 1:
             return False
         job = cast(EpisodeJob, env.job)
@@ -2920,7 +2928,7 @@ class Actor:
         if result == "win":  # a TERMINAL follows a STEP: the last acted frame is a decision of this fight
             last = cast(Frame, env.last_frame)
             assert last.glob[G.TOTAL_FLOOR] == fight.floor and last.glob[G.IN_COMBAT] == 1
-            self._fight_close(env, False, max(0.0, fight.hp_in - frame_facts(last).hp_frac))
+            self._fight_close(env, False, max(0.0, fight.hp_in - self._facts(last).hp_frac))
         elif result == "loss" or result in _CAP_RESULTS:
             self._fight_close(env, True, fight.hp_in)
 
@@ -3005,7 +3013,7 @@ class Actor:
         host = env.host
         seeds = gym.seeds.fork_seeds(k, False)
         floor = int(f.glob[G.TOTAL_FLOOR])
-        placeholder = _Fight(f"neighbour|{ntag}", "neighbour", env.job.ascension, floor, frame_facts(f).hp_frac)
+        placeholder = _Fight(f"neighbour|{ntag}", "neighbour", env.job.ascension, floor, self._facts(f).hp_frac)
         pre_hist, pre_cyc = env._pre_hist, env._pre_cyc
         env._pre_hist = env._pre_cyc = None
         fork = env.fork = _Fork(
@@ -3217,7 +3225,7 @@ class Actor:
         if res == "fight_won" or (kid.passed and res in ("win", "loss", "cap")):  # a GAME child after its fight
             hp_lost = max(0.0, fight.hp_in - kid.post_hp)
         elif res == "win":  # the run's last boss: the TERMINAL carries HP 0, the last decision counts
-            hp_lost = max(0.0, fight.hp_in - frame_facts(cast(Frame, env.last_frame)).hp_frac)
+            hp_lost = max(0.0, fight.hp_in - self._facts(cast(Frame, env.last_frame)).hp_frac)
         elif res in ("loss", "cap"):
             hp_lost = fight.hp_in
         c = gym.counters

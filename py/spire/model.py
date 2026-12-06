@@ -52,6 +52,7 @@ from .fool_mech import FoolMechModule
 from .public_inputs_v2 import PublicInputsV2Module
 from .relic_mech import MechSlots, RelicMech, build_mech_shared, build_orb_type_table
 from .rules import removal_terms
+from .strategy_mech import StrategyMechModule
 from .structured_obs import StructuredObsModule
 from .tactical_mech import TacticalMech
 from .vocab import Catalog
@@ -146,6 +147,8 @@ class ModelConfig:
     """Zero-init pure-Python Crystal Sphere geometric mechanism module (False = off, omitted from model_config_dict)."""
     class_deck_mech: bool = False
     """Zero-init pure-Python Class & Deck mechanism module (False = off, omitted from model_config_dict)."""
+    strategy_mech: bool = False
+    """Zero-init public combat strategy and active-cycle module (False = off, omitted from model_config_dict)."""
 
     def __post_init__(self) -> None:
         if isinstance(self.critic, Mapping):  # ModelConfig(**asdict(...)) round trip (checkpoints, kickstart)
@@ -169,6 +172,7 @@ class ModelConfig:
         assert isinstance(self.fool_mech, bool), f"fool_mech {self.fool_mech!r}: bool"
         assert isinstance(self.crystal_mech, bool), f"crystal_mech {self.crystal_mech!r}: bool"
         assert isinstance(self.class_deck_mech, bool), f"class_deck_mech {self.class_deck_mech!r}: bool"
+        assert isinstance(self.strategy_mech, bool), f"strategy_mech {self.strategy_mech!r}: bool"
 
     def to_dict(self) -> dict[str, Any]:
         return model_config_dict(self)
@@ -209,6 +213,8 @@ def model_config_dict(config: ModelConfig) -> dict[str, Any]:
         del d["crystal_mech"]
     if not config.class_deck_mech:
         del d["class_deck_mech"]
+    if not config.strategy_mech:
+        del d["strategy_mech"]
     return d
 
 
@@ -453,6 +459,7 @@ class SpireNet(nn.Module):
         self.fool_mech: FoolMechModule | None = None
         self.crystal_mech: CrystalMechModule | None = None
         self.class_deck_mech: ClassDeckMechModule | None = None
+        self.strategy_mech: StrategyMechModule | None = None
         self._ban_card_off, self._ban_card_rows = layout.regions["card"]
         if "card" in layout.static:
             self._ban_card_static_off, _, self._ban_card_levels = layout.static["card"]
@@ -547,6 +554,7 @@ class SpireNet(nn.Module):
             or self.tactical_mech is not None
             or config.fool_mech
             or config.class_deck_mech
+            or config.strategy_mech
         ):
             mslots = MechSlots.from_layout(layout)
             self._mech_slots = mslots
@@ -610,6 +618,10 @@ class SpireNet(nn.Module):
         if config.class_deck_mech:
             with torch.random.fork_rng(devices=[]):
                 self.class_deck_mech = ClassDeckMechModule(layout, catalog, d, config.init_std)
+        # Public strategy / multi-turn firepower / relic setup / active-cycle features; exact-zero projections.
+        if config.strategy_mech:
+            with torch.random.fork_rng(devices=[]):
+                self.strategy_mech = StrategyMechModule(layout, catalog, d, config.init_std)
         # Dense character-vocab-id -> expert-slot mapping so REGENT (8) and SILENT (10) never collide on expert 7.
         n_char_rows = max(layout.regions["character"][1], max(1, config.char_experts))
         c2e = torch.arange(n_char_rows, dtype=torch.long).clamp(0, max(0, config.char_experts - 1))
@@ -668,6 +680,8 @@ class SpireNet(nn.Module):
             self.crystal_mech.reset_deterministic(self.config.init_std)
         if self.class_deck_mech is not None:
             self.class_deck_mech.reset_deterministic(self.config.init_std)
+        if self.strategy_mech is not None:
+            self.strategy_mech.reset_deterministic(self.config.init_std)
 
     @property
     def n_params(self) -> int:
@@ -780,6 +794,7 @@ class SpireNet(nn.Module):
             has_t = self.tactical_mech is not None
             has_f = self.fool_mech is not None
             has_cd = self.class_deck_mech is not None
+            has_s = self.strategy_mech is not None
             shared = build_mech_shared(
                 self._mech_slots,
                 self._mech_seat_cols,
@@ -791,8 +806,8 @@ class SpireNet(nn.Module):
                 dest,
                 B,
                 T,
-                need_relic=has_r,
-                need_class=(has_c or has_f or has_cd),
+                need_relic=(has_r or has_s),
+                need_class=(has_c or has_f or has_cd or has_s),
                 need_tactical=has_t,
             )
             ent_feats: list[Tensor] = []
@@ -850,6 +865,13 @@ class SpireNet(nn.Module):
                 x = x + cdm_ent
                 mech_global_delta = cdm_pre if mech_global_delta is None else mech_global_delta + cdm_pre
                 mech_post_delta = cdm_post if mech_post_delta is None else mech_post_delta + cdm_post
+            if self.strategy_mech is not None:
+                sm_ent, sm_pre, sm_post = self.strategy_mech(
+                    types, batch["raw"], batch["rel"], dest, B, T, x.dtype, shared=shared
+                )
+                x = x + sm_ent
+                mech_global_delta = sm_pre if mech_global_delta is None else mech_global_delta + sm_pre
+                mech_post_delta = sm_post if mech_post_delta is None else mech_post_delta + sm_post
         cm_act_delta: Tensor | None = None
         if self.crystal_mech is not None:
             cm_cell, cm_act_delta, cm_post = self.crystal_mech(

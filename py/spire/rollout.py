@@ -43,6 +43,9 @@ GAE semantics (:func:`gae`)
     ``gamma^k * lam_macro``. Each episode uses ``lam_macro ** (1/n_seats)`` and
     ``lam_micro ** (1/n_seats)`` so trace decay is per single-seat-equivalent decision.
     A macro successor may be another seat's next room decision; combat remains one union stream.
+    ``lam_bridge`` optionally carries a fraction of the post-combat macro advantage into the last
+    micro step. With turn metadata, ``turn_micro_gae`` instead decays micro traces only at combat
+    round boundaries and uses the recorded per-transition (decision- or turn-based) discount.
 """
 from __future__ import annotations
 
@@ -141,6 +144,9 @@ class Segment:
     rewards_c: F32 | None = None
     # p12: floor + elite + boss portion of rewards per step (filled at release iff shaping fade is active; else None)
     rewards_prog: F32 | None = None
+    # Optional turn-aware GAE metadata; absent on legacy recordings and old IPC blobs.
+    turn_change: NDArray[np.int8] | None = None
+    turn_step: F32 | None = None
 
     def __len__(self) -> int:
         return len(self.actions)
@@ -161,12 +167,16 @@ class Segment:
     def version_min(self) -> int:
         return int(self.policy_version.min())
 
-    def _fill(self, t: EpisodeTargets, *, record_prog: bool = False) -> None:
+    def _fill(self, t: EpisodeTargets, *, record_prog: bool = False, record_turn: bool = False) -> None:
         sl = slice(self.start, self.start + len(self))
         self.rewards = t.rewards[sl].copy()
         self.combat_id = t.combat_id[sl].copy()
         self.hp_post = np.nan_to_num(t.hp_post[sl], nan=0.0)
         self.hp_mask = t.hp_mask[sl].copy()
+        if record_turn:
+            assert t.turn_change is not None and t.turn_step is not None
+            self.turn_change = t.turn_change[sl].astype(np.int8)
+            self.turn_step = t.turn_step[sl].copy()
         n = len(self)
         if t.win is not None and t.floors_left is not None:
             self.win = np.full(n, t.win, np.float32)
@@ -186,13 +196,13 @@ class Segment:
 
 def reward_groups(t: EpisodeTargets) -> F64:
     """(transitions, 3) float64 component rewards (R_WIN, R_PROG, R_SURV) of ``t`` (notes/critic/contract.md 4.1):
-    R_WIN = terminal if WIN, R_PROG = floor + elite + boss, R_SURV = hp + (terminal if LOSS). ``terminal`` is non-zero
-    on at most one step with one outcome, so the three sum to ``rewards`` exactly in real numbers."""
+    R_WIN = terminal if WIN, R_PROG = floor + elite + boss, R_SURV = hp + relic_setup + (terminal if LOSS).
+    ``terminal`` is non-zero on at most one step with one outcome, so the three sum to ``rewards`` exactly."""
     c = t.components64
     term = c["terminal"]
     zero = np.zeros_like(term)
     win = term if t.outcome == Outcome.WIN else zero
-    surv = c["hp"] + (term if t.outcome == Outcome.LOSS else zero)
+    surv = c["hp"] + c.get("relic_setup", zero) + (term if t.outcome == Outcome.LOSS else zero)
     return np.stack([win, c["floor"] + c["elite"] + c["boss"], surv], 1)
 
 
@@ -439,7 +449,7 @@ class RolloutStore:
                  config: RolloutConfig = RolloutConfig(), rewards: RewardConfig = RewardConfig(),
                  advice: bool = False, judged: bool = False, taste: bool = False, beh_temp: bool = False,
                  beh_max_prob: bool = False,
-                 critic_k: int = 0, record_prog: bool = False,
+                 critic_k: int = 0, record_prog: bool = False, record_turn: bool = False,
                  barrier: SiblingBarrier | None = None) -> None:
         """``critic_k`` > 0 (a critic run's training actor, notes/critic/contract.md 3): every step carries the
         tower's values (3 floats) and its CRIT row (2 + critic_k int16), every non-TERMINAL segment the tower's
@@ -450,6 +460,7 @@ class RolloutStore:
         self.critic_k = critic_k
         self.critic = critic_k > 0
         self.record_prog = record_prog
+        self.record_turn = record_turn
         self.barrier = barrier
         self.sink = barrier if barrier is not None else sink
         self.rooms = rooms
@@ -771,7 +782,7 @@ class RolloutStore:
     def _release(self, tr: _Track, targets: EpisodeTargets, n_segments: int) -> None:
         assert not tr.scout, "a scout's segments are never shipped"
         for seg in tr.pending[:n_segments]:
-            seg._fill(targets, record_prog=self.record_prog)
+            seg._fill(targets, record_prog=self.record_prog, record_turn=self.record_turn)
             if tr.fight_only:  # spec 2.3 (b): the run's outcome is known to a fight-only child only when it dies
                 seg.win = np.zeros(len(seg), np.float32)
                 seg.win_mask = np.zeros(len(seg), bool)
@@ -799,6 +810,14 @@ class GAEConfig:
     lam_macro: float = 0.95
     lam_micro: float = 0.95
     stitch_segments: bool = False  # trace through adjacent, contiguous fragments of the same episode
+    lam_bridge: float = 0.0  # combat-exit micro credit from the next post-combat macro advantage
+    turn_micro_gae: bool = False  # decay micro traces at turn boundaries only (needs turn metadata)
+
+    def __post_init__(self) -> None:
+        if not np.isfinite(self.lam_bridge) or not 0.0 <= self.lam_bridge <= 1.0:
+            raise ValueError(f"GAEConfig.lam_bridge must be in [0, 1], got {self.lam_bridge}")
+        if not isinstance(self.turn_micro_gae, bool):
+            raise TypeError(f"GAEConfig.turn_micro_gae must be bool, got {self.turn_micro_gae!r}")
 
 
 @dataclass
@@ -810,6 +829,8 @@ class _Padded:
     boot: F64  # (N,) value after each segment's last step (0 for TERMINAL)
     lengths: NDArray[np.int64]
     n_seats: NDArray[np.int8]
+    turn_change: NDArray[np.bool_] | None = None
+    turn_step: F64 | None = None
 
 
 def _pad(segments: Sequence[Segment], values: Floats | None, bootstrap: Floats | None,
@@ -834,7 +855,13 @@ def _pad(segments: Sequence[Segment], values: Floats | None, bootstrap: Floats |
         else np.asarray(bootstrap, np.float64).copy()
     boot[np.fromiter((s.end == SegmentEnd.TERMINAL for s in segments), bool, n)] = 0.0
     n_seats = np.fromiter((len(s.meta.characters) for s in segments), np.int8, len(segments))
-    return _Padded(r, v, valid, cid, boot, lengths, n_seats)
+    turn_change = turn_step = None
+    if all(s.turn_change is not None and s.turn_step is not None for s in segments):
+        turn_change = np.zeros((n, t), bool)
+        turn_step = np.ones((n, t), dtype=np.float64)
+        turn_change[valid] = np.concatenate([s.turn_change for s in segments]).astype(bool)
+        turn_step[valid] = np.concatenate([s.turn_step for s in segments])
+    return _Padded(r, v, valid, cid, boot, lengths, n_seats, turn_change, turn_step)
 
 
 def seat_trace_decay(lam: float, n_seats: int) -> float:
@@ -924,6 +951,12 @@ def _gae_stitched(segments: Sequence[Segment], cfg: GAEConfig, values: Floats | 
     cid = np.concatenate([s.combat_id for s in segments])
     lam_macro = np.repeat([seat_trace_decay(cfg.lam_macro, len(s.meta.characters)) for s in segments], lengths)
     lam_micro = np.repeat([seat_trace_decay(cfg.lam_micro, len(s.meta.characters)) for s in segments], lengths)
+    turn_mode = cfg.turn_micro_gae and all(
+        s.turn_change is not None and s.turn_step is not None for s in segments
+    )
+    if turn_mode:
+        turn_change = np.concatenate([s.turn_change for s in segments]).astype(bool)
+        turn_step = np.concatenate([s.turn_step for s in segments]).astype(np.float64)
     # The last transition of each unjoined fragment uses its own bootstrap, never the
     # first value of an unrelated episode that happens to follow it in the minibatch.
     boundary: dict[int, float] = {}
@@ -936,28 +969,44 @@ def _gae_stitched(segments: Sequence[Segment], cfg: GAEConfig, values: Floats | 
     a_mu = s_acc = dist = hv = ha = next_v = 0.0
     have_macro = False
     g = cfg.gamma
+    option_disc = 1.0
     for t in range(n - 1, -1, -1):
         if t in boundary:
             a_mu = s_acc = dist = ha = 0.0
             have_macro = False
+            option_disc = 1.0
             next_v = hv = boundary[t]
-        delta = r[t] + g * next_v - v[t]
+        gt = turn_step[t] if turn_mode else g
+        delta = r[t] + gt * next_v - v[t]
         if not cfg.macro_micro:
             a_mu = delta + g * cfg.lam * a_mu
             adv[t] = a_mu
         else:
             same_combat = t not in boundary and cid[t] >= 0 and cid[t + 1] == cid[t]
-            a_mu = delta + g * lam_micro[t] * a_mu * same_combat
+            if not turn_mode and cfg.lam_bridge == 0.0:
+                a_mu = delta + g * lam_micro[t] * a_mu * same_combat
+            else:
+                micro_lam = lam_micro[t]
+                if turn_mode and same_combat and not turn_change[t]:
+                    micro_lam = 1.0
+                a_mu = delta + gt * micro_lam * a_mu * same_combat
+                if (cfg.lam_bridge != 0.0 and not same_combat and t not in boundary
+                        and cid[t] >= 0 and cid[t + 1] < 0):
+                    a_mu = a_mu + g * cfg.lam_bridge * have_macro * ha
             if cid[t] < 0:
-                disc = g ** (1.0 + dist)
-                a_mac = r[t] + g * s_acc + disc * hv - v[t] + disc * lam_macro[t] * have_macro * ha
+                disc = gt * option_disc if turn_mode else g ** (1.0 + dist)
+                a_mac = r[t] + gt * s_acc + disc * hv - v[t] + disc * lam_macro[t] * have_macro * ha
                 adv[t] = a_mac
                 s_acc = dist = 0.0
+                option_disc = 1.0
                 hv, ha, have_macro = v[t], a_mac, True
             else:
                 adv[t] = a_mu
-                s_acc = r[t] + g * s_acc
-                dist += 1.0
+                s_acc = r[t] + gt * s_acc
+                if turn_mode:
+                    option_disc *= gt
+                else:
+                    dist += 1.0
         next_v = v[t]
     return adv, v
 
@@ -987,10 +1036,16 @@ def _gae_macro_micro(p: _Padded, cfg: GAEConfig) -> F64:
     valid, cid = p.valid, p.cid
     micro = valid & (cid >= 0)
     macro = valid & (cid < 0)
+    turn_mode = cfg.turn_micro_gae and p.turn_change is not None and p.turn_step is not None
     # micro streams: per-decision GAE whose trace stops when the next decision leaves the combat
-    delta = (p.r + g * _next_values(p) - p.v) * valid
+    if turn_mode:
+        delta = (p.r + p.turn_step * _next_values(p) - p.v) * valid
+    else:
+        delta = (p.r + g * _next_values(p) - p.v) * valid
     cont = np.zeros_like(valid)
     cont[:, :-1] = micro[:, :-1] & micro[:, 1:] & (cid[:, 1:] == cid[:, :-1])
+    bridge = np.zeros_like(valid)
+    bridge[:, :-1] = micro[:, :-1] & (cid[:, 1:] < 0) & valid[:, 1:]
     n, tmax = delta.shape
     adv = np.zeros_like(delta)
     a_mu = np.zeros(n)
@@ -998,20 +1053,40 @@ def _gae_macro_micro(p: _Padded, cfg: GAEConfig) -> F64:
     # step (exclusive), its distance, V and A of that macro step, and whether one exists.
     s_acc = np.zeros(n)
     dist = np.zeros(n)
+    option_disc = np.ones(n)
     hv = p.boot.copy()
     ha = np.zeros(n)
     hm = np.zeros(n, bool)
-    k_mu = g * np.asarray([seat_trace_decay(cfg.lam_micro, int(n)) for n in p.n_seats])
+    lam_by_seat = np.asarray([seat_trace_decay(cfg.lam_micro, int(n)) for n in p.n_seats])
+    k_mu = g * lam_by_seat
     lam_macro = np.asarray([seat_trace_decay(cfg.lam_macro, int(n)) for n in p.n_seats])
     for t in range(tmax - 1, -1, -1):
-        a_mu = delta[:, t] + k_mu * cont[:, t] * a_mu
+        if not turn_mode and cfg.lam_bridge == 0.0:
+            a_mu = delta[:, t] + k_mu * cont[:, t] * a_mu
+        else:
+            if turn_mode:
+                gamma_step = p.turn_step[:, t]
+                micro_lam = np.where(p.turn_change[:, t], lam_by_seat, 1.0)
+                k = gamma_step * micro_lam
+            else:
+                gamma_step = g
+                k = k_mu
+            a_mu = delta[:, t] + k * cont[:, t] * a_mu
+            if cfg.lam_bridge != 0.0:
+                a_mu = a_mu + g * cfg.lam_bridge * bridge[:, t] * hm * ha
         mac, mic = macro[:, t], micro[:, t]
-        k = 1.0 + dist
-        disc = g ** k
-        a_mac = p.r[:, t] + g * s_acc + disc * hv - p.v[:, t] + disc * lam_macro * hm * ha
+        if turn_mode:
+            gamma_step = p.turn_step[:, t]
+            disc = gamma_step * option_disc
+        else:
+            gamma_step = g
+            disc = g ** (1.0 + dist)
+        a_mac = p.r[:, t] + gamma_step * s_acc + disc * hv - p.v[:, t] + disc * lam_macro * hm * ha
         adv[:, t] = np.where(mac, a_mac, np.where(mic, a_mu, 0.0))
-        s_acc = np.where(mac, 0.0, np.where(mic, p.r[:, t] + g * s_acc, s_acc))
+        s_acc = np.where(mac, 0.0, np.where(mic, p.r[:, t] + gamma_step * s_acc, s_acc))
         dist = np.where(mac, 0.0, np.where(mic, 1.0 + dist, dist))
+        if turn_mode:
+            option_disc = np.where(mac, 1.0, np.where(mic, gamma_step * option_disc, option_disc))
         hv = np.where(mac, p.v[:, t], hv)
         ha = np.where(mac, a_mac, ha)
         hm = hm | mac

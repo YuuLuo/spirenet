@@ -53,6 +53,11 @@ TERMINAL frame), a single **team** scalar shared by all seats::
   ``clip(hp, 0) / max_hp`` (dead seats count 0). ``gamma`` must be the per-decision discount
   of the advantage estimator; then the discounted sum of the shaping terms over an episode
   telescopes to ``-Phi(s_0)``, a constant, so it cannot change which policy is optimal.
+  With ``hp_combat_end_only``, in-combat frames instead have zero potential and the same
+  potential-based shaping settles only when combat ends. With ``discount_mode="turn"``, the
+  transition discount is one within a combat round and ``gamma`` at round / combat boundaries.
+  The optional ``relic_setup`` component adds a small, non-potential bonus on won combat exits
+  for verified cross-combat counter relics left at their pre-trigger slots.
 
 Auxiliary targets (model heads ``pwin_logit`` / ``floors_pred`` / ``hp_pred``):
 
@@ -73,6 +78,7 @@ from typing import NamedTuple, Sequence
 import numpy as np
 from numpy.typing import NDArray
 
+from .persistent_relics import frame_persistent_relic_score
 from .proto import Frame
 from .schema import (
     GLOBAL_OFFSET,
@@ -109,6 +115,8 @@ class Facts(NamedTuple):
     elites_won: int = 0  # GLOBAL[ELITES_WON]
     bosses_won: int = 0  # GLOBAL[BOSSES_WON]
     terminal_reason: int = 0  # GLOBAL[TERMINAL_REASON] of a TERMINAL frame (0 for OBS frames)
+    combat_round: int = 0  # GLOBAL[COMBAT_ROUND]
+    relic_setup_score: float = 0.0  # owned persistent-counter relics at their pre-trigger slots
 
     @property
     def terminal(self) -> bool:
@@ -123,7 +131,8 @@ class Facts(NamedTuple):
 _TRUNC = frozenset(int(r) for r in TRUNCATION_REASONS)
 _CAPS = frozenset((int(TerminalReason.DECISION_CAP), int(TerminalReason.COMBAT_TURN_CAP)))
 _LOSS = int(Result.LOSS)
-(_MSG, _RES, _KIND, _FLOOR, _ROOM, _IC, _HP, _NACT, _OVF, _ELITES, _BOSSES, _REASON) = range(len(Facts._fields))
+(_MSG, _RES, _KIND, _FLOOR, _ROOM, _IC, _HP, _NACT, _OVF, _ELITES, _BOSSES, _REASON,
+ _ROUND, _RELIC_SETUP) = range(len(Facts._fields))
 _HP_COLS = [int(SeatCol.HP), int(SeatCol.MAX_HP)]
 
 
@@ -153,6 +162,7 @@ def _team_hp_lists(hps: Sequence[int], mxs: Sequence[int]) -> float:
 _SEATS_T, _SEAT_W = int(Table.SEATS), N_COLS[Table.SEATS]
 _S_HP, _S_MAX = int(SeatCol.HP), int(SeatCol.MAX_HP)
 _G_KIND, _G_FLOOR, _G_ROOM, _G_IC = int(G.KIND), int(G.TOTAL_FLOOR), int(G.ROOM_TYPE), int(G.IN_COMBAT)
+_G_ROUND = int(G.COMBAT_ROUND)
 _G_ELITES, _G_BOSSES, _G_REASON = int(G.ELITES_WON), int(G.BOSSES_WON), int(G.TERMINAL_REASON)
 _OBS, _TERMINAL, _F_OVF = int(MsgType.OBS), int(MsgType.TERMINAL), int(FrameFlag.OVERFLOW)
 _SEAT_ROWS = [struct.Struct(f"<{k * _SEAT_W}i") for k in range(MAX_ROWS[Table.SEATS] + 1)]
@@ -167,24 +177,27 @@ def _gather_struct(indices: Sequence[int]) -> tuple[struct.Struct, int]:
     return struct.Struct(fmt), GLOBAL_OFFSET + indices[0] * 4
 
 
-assert _G_KIND < _G_FLOOR < _G_ROOM < _G_IC < _G_ELITES < _G_BOSSES < _G_REASON
-_FACT_G, _FACT_OFF = _gather_struct((_G_KIND, _G_FLOOR, _G_ROOM, _G_IC, _G_ELITES, _G_BOSSES, _G_REASON))
+assert _G_KIND < _G_FLOOR < _G_ROOM < _G_IC < _G_ROUND < _G_ELITES < _G_BOSSES < _G_REASON
+_FACT_G, _FACT_OFF = _gather_struct(
+    (_G_KIND, _G_FLOOR, _G_ROOM, _G_IC, _G_ROUND, _G_ELITES, _G_BOSSES, _G_REASON)
+)
 
 
-def frame_facts(frame: Frame) -> Facts:
+def frame_facts(frame: Frame, persistent_relics: NDArray[np.float32] | None = None) -> Facts:
     """Extract :class:`Facts` from an OBS or TERMINAL frame."""
     msg = frame.msg_type
     if msg != _OBS and msg != _TERMINAL:
         raise ValueError(f"facts need an OBS or TERMINAL frame, got {frame!r}")
-    kind, floor, room, ic, elites, bosses, reason = _FACT_G.unpack_from(frame.payload, _FACT_OFF)
+    kind, floor, room, ic, combat_round, elites, bosses, reason = _FACT_G.unpack_from(frame.payload, _FACT_OFF)
     n = frame.rows[_SEATS_T]
     if n >= 0 and frame._tables is None:  # SEATS straight from the payload bytes
         v = _SEAT_ROWS[n].unpack_from(frame.payload, frame.offsets[_SEATS_T] * 4)
         hp = _team_hp_lists(v[_S_HP::_SEAT_W], v[_S_MAX::_SEAT_W])
     else:
         hp = team_hp_fraction(frame.table(Table.SEATS))
+    setup = 0.0 if persistent_relics is None else frame_persistent_relic_score(frame, persistent_relics)
     return Facts(msg, frame.result, kind, floor, room, bool(ic), hp, frame.n_actions, bool(frame.flags & _F_OVF),
-                 elites, bosses, reason if msg == _TERMINAL else 0)
+                 elites, bosses, reason if msg == _TERMINAL else 0, combat_round, setup)
 
 
 @dataclass(frozen=True)
@@ -214,10 +227,17 @@ class RewardConfig:
     gamma: float = 0.9998  # must equal the advantage estimator's per-decision gamma
     kills: str = "counters"  # "counters": host GLOBAL[ELITES_WON / BOSSES_WON]; "rooms": inferred (old rule)
     caps_as_failure: bool = True  # policy-caused caps: death reward, zero terminal potential, no bootstrap
+    hp_combat_end_only: bool = False  # zero HP potential on in-combat frames; settle at combat exit
+    discount_mode: str = "decision"  # "decision" (legacy) or "turn" (no discount within one combat round)
+    relic_setup_bonus: float = 0.0  # small won-combat reward for verified persistent-counter setup
 
     def __post_init__(self) -> None:
         if self.kills not in ("counters", "rooms"):
             raise ValueError(f"RewardConfig.kills must be 'counters' or 'rooms', got {self.kills!r}")
+        if self.discount_mode not in ("decision", "turn"):
+            raise ValueError(f"RewardConfig.discount_mode must be 'decision' or 'turn', got {self.discount_mode!r}")
+        if not np.isfinite(self.relic_setup_bonus) or self.relic_setup_bonus < 0.0:
+            raise ValueError(f"RewardConfig.relic_setup_bonus must be finite >= 0, got {self.relic_setup_bonus}")
 
 
 class Outcome(IntEnum):
@@ -238,7 +258,7 @@ class Outcome(IntEnum):
         return self in (Outcome.ABORTED, Outcome.OVERFLOW)
 
 
-REWARD_COMPONENTS = ("floor", "elite", "boss", "terminal", "hp")
+REWARD_COMPONENTS = ("floor", "elite", "boss", "terminal", "hp")  # legacy; "relic_setup" is conditional
 
 
 @dataclass
@@ -260,8 +280,10 @@ class EpisodeTargets:
     win: float | None = None  # WIN / LOSS episodes only
     floors_left: F32 | None = None  # WIN / LOSS episodes only
     n_combats: int = field(default=0)
-    # the five components in float64 (the critic's component rewards are summed from these: notes/critic/contract.md 4.1)
+    # reward components in float64 (the critic's component rewards are summed from these)
     components64: dict[str, NDArray[np.float64]] = field(default_factory=dict)
+    turn_change: NDArray[np.bool_] | None = None  # same-combat transition into a new COMBAT_ROUND
+    turn_step: F32 | None = None  # discount of each transition (1 intra-turn in "turn" mode)
 
 
 def episode_targets(facts: Sequence[Facts], rooms: RoomIds, cfg: RewardConfig = RewardConfig()) -> EpisodeTargets:
@@ -305,11 +327,15 @@ def episode_targets(facts: Sequence[Facts], rooms: RoomIds, cfg: RewardConfig = 
     if cap_failure:
         ic[-1] = bool(F[-1, _IC])  # failure ends the objective, but does not observe post-combat HP
     hp = F[:, _HP]
-    phi = cfg.hp_coef * np.where(term, 0.0, hp)
+    phi = cfg.hp_coef * np.where(term | ic if cfg.hp_combat_end_only else term, 0.0, hp)
 
     same_floor = floor[1:] == floor[:-1]
     continues = ic[:-1] & ic[1:] & same_floor  # frames t and t+1 are in the same combat
     ends = ic[:-1] & ~continues  # a combat ends at transition t
+    turn_change = continues & (F[1:, _ROUND] != F[:-1, _ROUND])
+    turn_step = np.full(n - 1, cfg.gamma, dtype=np.float64)
+    if cfg.discount_mode == "turn":
+        turn_step[continues & ~turn_change] = 1.0
     if cfg.kills == "counters":
         elite_k = np.maximum(F[1:, _ELITES] - F[:-1, _ELITES], 0.0)
         boss_k = np.maximum(F[1:, _BOSSES] - F[:-1, _BOSSES], 0.0)
@@ -320,8 +346,11 @@ def episode_targets(facts: Sequence[Facts], rooms: RoomIds, cfg: RewardConfig = 
         "elite": cfg.elite * elite_k,
         "boss": cfg.boss * boss_k,
         "terminal": np.zeros(n - 1),
-        "hp": cfg.gamma * phi[1:] - phi[:-1],
+        "hp": turn_step * phi[1:] - phi[:-1],
     }
+    if cfg.relic_setup_bonus != 0.0:
+        won_ends = ends & (outcome != Outcome.TRUNCATED) & ~(term[1:] & (outcome == Outcome.LOSS))
+        comp["relic_setup"] = (cfg.relic_setup_bonus * won_ends * F[:-1, _RELIC_SETUP])
     if finished:
         comp["terminal"][-1] = cfg.win if outcome == Outcome.WIN else cfg.death
     rewards = sum(comp.values(), np.zeros(n - 1))
@@ -345,6 +374,8 @@ def episode_targets(facts: Sequence[Facts], rooms: RoomIds, cfg: RewardConfig = 
         hp_mask=np.isfinite(hp_post),
         n_combats=n_combats,
         components64=comp,
+        turn_change=turn_change,
+        turn_step=turn_step.astype(np.float32),
     )
     if finished:
         out.win = float(outcome == Outcome.WIN)

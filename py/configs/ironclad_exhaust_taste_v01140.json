@@ -1,0 +1,51 @@
+{
+ "version": 1,
+ "note": "STS2 v0.114.0 Ironclad exhaust engines and fast-cycling combinations; all IDs verified against host/vocab.",
+ "characters": {
+  "IRONCLAD": {
+   "families": {
+    "exhaust_engine": {
+     "cards": {
+      "ASHEN_STRIKE": 1,
+      "BRAND": 1,
+      "BURNING_PACT": 2,
+      "CINDER": 1,
+      "CORRUPTION": 1,
+      "DARK_EMBRACE": 1,
+      "DRUM_OF_BATTLE": 1,
+      "EVIL_EYE": 1,
+      "FEEL_NO_PAIN": 1,
+      "FIEND_FIRE": 1,
+      "FORGOTTEN_RITUAL": 1,
+      "HAVOC": 1,
+      "HOWL_FROM_BEYOND": 1,
+      "MIDNIGHT": 1,
+      "PACTS_END": 1,
+      "PURITY": 1,
+      "SECOND_WIND": 1,
+      "STOKE": 1,
+      "THRASH": 1,
+      "TRUE_GRIT": 2
+     }
+    },
+    "thin_cycle_combo": {
+     "cards": {
+      "BATTLE_TRANCE": 1,
+      "BLOODLETTING": 1,
+      "BURNING_PACT": 2,
+      "DARK_EMBRACE": 1,
+      "FINESSE": 1,
+      "FLASH_OF_STEEL": 1,
+      "HAVOC": 1,
+      "OFFERING": 1,
+      "POMMEL_STRIKE": 1,
+      "PURITY": 1,
+      "SECOND_WIND": 1,
+      "SHRUG_IT_OFF": 1,
+      "TRUE_GRIT": 2
+     }
+    }
+   }
+  }
+ }
+}

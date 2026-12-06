@@ -192,10 +192,15 @@ class PPOConfig:
     crystal_mech_lr_mult: float = 1.0
     # Dedicated LR multiplier for zero-init ClassDeckMechModule parameters (1.0 = default, omitted from config dicts)
     class_deck_mech_lr_mult: float = 1.0
+    # Dedicated LR multiplier for zero-init StrategyMechModule parameters (1.0 = default, omitted from config dicts)
+    strategy_mech_lr_mult: float = 1.0
+    policy_warmup_updates: int = 0  # value/aux-only updates after initialization or warm-start (0 = off)
 
     def __post_init__(self) -> None:
         assert self.kl_lr_target is None or (math.isfinite(self.kl_lr_target) and self.kl_lr_target > 0), \
             "kl_lr_target must be finite and positive"
+        assert (isinstance(self.policy_warmup_updates, int) and not isinstance(self.policy_warmup_updates, bool)
+                and self.policy_warmup_updates >= 0), f"policy_warmup_updates {self.policy_warmup_updates}: >= 0"
         parse_advice(self.advice)  # unknown kinds / habits / bad numbers fail here, names at the vocab (Advisor)
         assert not self.taste.on or not (self.recompute_values or self.decoupled_clip_anchor), \
             "taste: recompute_values and decoupled_clip_anchor re-derive the behaviour log-prob; both must be off"
@@ -276,9 +281,17 @@ class PPOConfig:
             f"crystal_mech_lr_mult {self.crystal_mech_lr_mult}: must be finite > 0"
         assert math.isfinite(self.class_deck_mech_lr_mult) and self.class_deck_mech_lr_mult > 0.0, \
             f"class_deck_mech_lr_mult {self.class_deck_mech_lr_mult}: must be finite > 0"
+        assert math.isfinite(self.strategy_mech_lr_mult) and self.strategy_mech_lr_mult > 0.0, \
+            f"strategy_mech_lr_mult {self.strategy_mech_lr_mult}: must be finite > 0"
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
+        if self.policy_warmup_updates == 0:
+            del d["policy_warmup_updates"]
+        if self.gae.lam_bridge == 0.0:
+            del d["gae"]["lam_bridge"]
+        if not self.gae.turn_micro_gae:
+            del d["gae"]["turn_micro_gae"]
         if self.critic is None:  # a learner without the critic has the config of tree p4
             del d["critic"]
         if self.kickstart.floor == 0.0:  # a kickstart without a floor has the config of tree p6
@@ -303,6 +316,8 @@ class PPOConfig:
             del d["crystal_mech_lr_mult"]
         if self.class_deck_mech_lr_mult == 1.0:
             del d["class_deck_mech_lr_mult"]
+        if self.strategy_mech_lr_mult == 1.0:
+            del d["strategy_mech_lr_mult"]
         for k, v in _EXIT_CONFIG_DEFAULTS:
             if d[k] == v:
                 del d[k]
@@ -539,6 +554,7 @@ def _param_groups(
     fool_mech_lr_mult: float = 1.0,
     crystal_mech_lr_mult: float = 1.0,
     class_deck_mech_lr_mult: float = 1.0,
+    strategy_mech_lr_mult: float = 1.0,
     *,
     split_plan: bool | None = None,
 ) -> list[dict[str, Any]]:
@@ -562,6 +578,8 @@ def _param_groups(
     cm_other: list[nn.Parameter] = []
     cdm_decay: list[nn.Parameter] = []
     cdm_other: list[nn.Parameter] = []
+    sm_decay: list[nn.Parameter] = []
+    sm_other: list[nn.Parameter] = []
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
@@ -585,6 +603,11 @@ def _param_groups(
                 cdm_other.append(p)
             else:
                 cdm_decay.append(p)
+        elif name.startswith("strategy_mech."):
+            if p.ndim < 2 or id(p) in no_decay:
+                sm_other.append(p)
+            else:
+                sm_decay.append(p)
         elif do_split_plan and name in plan_set:
             plan_p.append(p)
         elif p.ndim < 2 or id(p) in no_decay:
@@ -601,6 +624,8 @@ def _param_groups(
         f"ppo.crystal_mech_lr_mult={crystal_mech_lr_mult} requires model.crystal_mech = True"
     assert class_deck_mech_lr_mult == 1.0 or bool(cdm_decay or cdm_other), \
         f"ppo.class_deck_mech_lr_mult={class_deck_mech_lr_mult} requires model.class_deck_mech = True"
+    assert strategy_mech_lr_mult == 1.0 or bool(sm_decay or sm_other), \
+        f"ppo.strategy_mech_lr_mult={strategy_mech_lr_mult} requires model.strategy_mech = True"
     groups: list[dict[str, Any]] = [
         {"params": decay, "weight_decay": weight_decay},
         {"params": other, "weight_decay": 0.0},
@@ -646,6 +671,16 @@ def _param_groups(
         groups.append({
             "params": cdm_other, "weight_decay": 0.0,
             "lr_mult": float(class_deck_mech_lr_mult), "class_deck_mech": True,
+        })
+    if sm_decay:
+        groups.append({
+            "params": sm_decay, "weight_decay": weight_decay,
+            "lr_mult": float(strategy_mech_lr_mult), "strategy_mech": True,
+        })
+    if sm_other:
+        groups.append({
+            "params": sm_other, "weight_decay": 0.0,
+            "lr_mult": float(strategy_mech_lr_mult), "strategy_mech": True,
         })
     return [g for g in groups if g["params"]]
 
@@ -866,6 +901,7 @@ class Learner:
                 fool_mech_lr_mult=cfg.fool_mech_lr_mult,
                 crystal_mech_lr_mult=cfg.crystal_mech_lr_mult,
                 class_deck_mech_lr_mult=cfg.class_deck_mech_lr_mult,
+                strategy_mech_lr_mult=cfg.strategy_mech_lr_mult,
             )
         else:
             assert getattr(model, "critic", None) is None, "model.critic needs ppo.critic"
@@ -876,6 +912,7 @@ class Learner:
                 fool_mech_lr_mult=cfg.fool_mech_lr_mult,
                 crystal_mech_lr_mult=cfg.crystal_mech_lr_mult,
                 class_deck_mech_lr_mult=cfg.class_deck_mech_lr_mult,
+                strategy_mech_lr_mult=cfg.strategy_mech_lr_mult,
             )
         self.opt = torch.optim.AdamW(groups, lr=cfg.lr, betas=cfg.betas, eps=cfg.adam_eps, fused=cuda)
         for g in self.opt.param_groups:
@@ -886,6 +923,7 @@ class Learner:
         self.ret_moments = RunningMoments()
         self.version = 0
         self.updates = 0
+        self._warmup_start_update = 0
         self.samples_seen = 0
         self.negative_staleness_samples = 0  # refusals in this learner process, saved for crash diagnosis
         self._ent_by_kind = np.full(N_KIND_SLOTS, cfg.ent_coef, np.float32)
@@ -1426,9 +1464,15 @@ class Learner:
             "tempered steps with taste, advice or the decoupled clip anchor"
         return temps, combat, tempered
 
+    def _policy_warmup_active(self) -> bool:
+        return (self.cfg.policy_warmup_updates > 0
+                and self.updates - self._warmup_start_update < self.cfg.policy_warmup_updates)
+
     def _ent_coef(self, rb: RolloutBatch) -> np.ndarray:
         """Entropy coefficient per sample: by decision kind, divided by the episode's seat count when
         ``ent_coef_seat_scaled`` is set (unchanged for single-seat episodes)."""
+        if self._policy_warmup_active():
+            return np.zeros(len(rb), np.float32)
         coef = self._ent_by_kind[rb.kinds.astype(np.int64)]
         if not self.cfg.ent_coef_seat_scaled:
             return coef
@@ -1437,6 +1481,8 @@ class Learner:
 
     def _policy_advantages(self, rb: RolloutBatch, plan_bonus: float = 0.0) -> np.ndarray:
         """GAE advantages (float32) plus advice / habit / plan-teaching offsets (never returns), before normalisation."""
+        if self._policy_warmup_active():
+            return np.zeros(len(rb), np.float32)
         adv = rb.advantages.astype(np.float32)
         if self._advice:
             assert rb.advice_row is not None and rb.advice_hp is not None, "advice rules need segments with advice records"
@@ -1686,6 +1732,7 @@ class Learner:
         cfg = self.cfg
         st = self.stepper
         assert st is not None
+        st.policy_scale.fill_(0.0 if self._policy_warmup_active() else 1.0)
         rep = self.replica
         saved_a = None
         saved_reps: list[tuple[int, int]] | None = None
@@ -2177,7 +2224,7 @@ class Learner:
             if self.distil:
                 bonus = logits.new_zeros(())
             uniform_ce = logits.new_zeros(())
-            if self._uniform_kl is not None and not self.distil:
+            if self._uniform_kl is not None and not self.distil and not self._policy_warmup_active():
                 uniform_ce = (uniform_cross_entropy(logits, reference_probs)
                               * self._uniform_kl[T.kinds[i]] * pmf).sum() / den["pol"]
 
@@ -2636,7 +2683,8 @@ class Learner:
              migrate_random_ban_input: bool = False,
              migrate_fool_mech: bool = False,
              migrate_crystal_mech: bool = False,
-             migrate_class_deck_mech: bool = False) -> dict[str, Any]:
+             migrate_class_deck_mech: bool = False,
+             migrate_strategy_mech: bool = False) -> dict[str, Any]:
         """Restore strictly, with explicit one-time history, seat-symmetry or co-op migration.
 
         Migration is one-way and explicit. Old online/EMA weights and Adam states are preserved;
@@ -2701,17 +2749,31 @@ class Learner:
             compared = replace(compared, crystal_mech_lr_mult=self.cfg.crystal_mech_lr_mult)
         if saved_cfg.class_deck_mech_lr_mult != self.cfg.class_deck_mech_lr_mult:
             compared = replace(compared, class_deck_mech_lr_mult=self.cfg.class_deck_mech_lr_mult)
+        if saved_cfg.strategy_mech_lr_mult != self.cfg.strategy_mech_lr_mult:
+            compared = replace(compared, strategy_mech_lr_mult=self.cfg.strategy_mech_lr_mult)
         if not allow_config_change and _normalise(compared.to_dict()) != _normalise(self.cfg.to_dict()):
             raise ValueError(f"{path}: checkpoint config differs from the learner's (allow_config_change=True "
                              "to override)")
-        model_state, ema_state, optimizer_state = ck["model"], ck["ema"], ck["optimizer"]
+        model_state, ema_state, optimizer_state = ck.get("model"), ck.get("ema"), ck.get("optimizer")
+        slim_ema = model_state is None and ema_state is not None
+        if slim_ema:
+            assert allow_config_change, "slim EMA warm-start requires allow_config_change=True"
+            model_state = {k: v.detach().clone() for k, v in ema_state.items()}
+            ema_state = {k: v.detach().clone() for k, v in ema_state.items()}
+        assert model_state is not None and ema_state is not None, "checkpoint needs model or EMA weights"
+
+        def _opt_migrate(migration: Callable[..., dict[str, Any]], *args: Any, **kwargs: Any) -> None:
+            nonlocal optimizer_state
+            if optimizer_state is not None:
+                optimizer_state = migration(optimizer_state, *args, **kwargs)
+
         assert sum((migrate_public_history, migrate_seat_symmetry, migrate_coop_features, migrate_forecast,
                     migrate_calc, migrate_inputs2, migrate_rules, rules_free, migrate_critic,
                     migrate_hlgauss, migrate_plan, migrate_structured_obs, migrate_public_inputs_v2,
                     migrate_random_ban_input, migrate_fool_mech, migrate_crystal_mech,
-                    migrate_class_deck_mech)) <= 1, \
+                    migrate_class_deck_mech, migrate_strategy_mech)) <= 1, \
             "perform checkpoint migrations separately"
-        saved_rules_c = ck["counters"].get("rules")  # spire.rules: none recorded = a "mask" checkpoint
+        saved_rules_c = (ck.get("counters") or {}).get("rules")  # spire.rules: none recorded = a "mask" checkpoint
         saved_mode = "mask" if saved_rules_c is None else saved_rules_c["mode"]
         if migrate_rules:
             assert (saved_mode, self.rules_mode) == ("mask", "teach"), \
@@ -2730,34 +2792,33 @@ class Learner:
             assert isinstance(self.model, SpireNet) and isinstance(self.ema, SpireNet)
             model_state = migrate_public_history_weights(model_state, self.model)
             ema_state = migrate_public_history_weights(ema_state, self.ema)
-            optimizer_state = _migrate_history_optimizer(optimizer_state, self.model, self.opt)
+            _opt_migrate(_migrate_history_optimizer, self.model, self.opt)
         if migrate_seat_symmetry:
             assert isinstance(self.model, SpireNet) and isinstance(self.ema, SpireNet)
             assert isinstance(self.tokenizer, Tokenizer)
             assert not self.opt.state, "seat migration must precede optimizer updates"
             model_state = migrate_seat_symmetry_weights(model_state, self.model, self.tokenizer.layout)
             ema_state = migrate_seat_symmetry_weights(ema_state, self.ema, self.tokenizer.layout)
-            optimizer_state = migrate_seat_symmetry_optimizer(
-                optimizer_state, self.model, self.tokenizer.layout, self.opt, reset=reset_seat_symmetry_optimizer)
+            _opt_migrate(migrate_seat_symmetry_optimizer,
+                         self.model, self.tokenizer.layout, self.opt, reset=reset_seat_symmetry_optimizer)
         if migrate_coop_features:
             assert isinstance(self.model, SpireNet) and isinstance(self.ema, SpireNet)
             assert isinstance(self.tokenizer, Tokenizer)
             model_state = migrate_coop_features_weights(model_state, self.model, self.tokenizer.layout)
             ema_state = migrate_coop_features_weights(ema_state, self.ema, self.tokenizer.layout)
-            optimizer_state = migrate_coop_features_optimizer(optimizer_state, self.model,
-                                                               self.tokenizer.layout, self.opt)
+            _opt_migrate(migrate_coop_features_optimizer, self.model, self.tokenizer.layout, self.opt)
         if migrate_forecast:
             assert isinstance(self.model, SpireNet) and isinstance(self.ema, SpireNet)
             assert isinstance(self.tokenizer, Tokenizer)
             model_state = migrate_forecast_weights(model_state, self.model, self.tokenizer.layout)
             ema_state = migrate_forecast_weights(ema_state, self.ema, self.tokenizer.layout)
-            optimizer_state = migrate_forecast_optimizer(optimizer_state, self.model, self.tokenizer.layout, self.opt)
+            _opt_migrate(migrate_forecast_optimizer, self.model, self.tokenizer.layout, self.opt)
         if migrate_calc:
             assert isinstance(self.model, SpireNet) and isinstance(self.ema, SpireNet)
             assert isinstance(self.tokenizer, Tokenizer)
             model_state = migrate_calc_weights(model_state, self.model, self.tokenizer.layout)
             ema_state = migrate_calc_weights(ema_state, self.ema, self.tokenizer.layout)
-            optimizer_state = migrate_calc_optimizer(optimizer_state, self.model, self.tokenizer.layout, self.opt)
+            _opt_migrate(migrate_calc_optimizer, self.model, self.tokenizer.layout, self.opt)
         if migrate_inputs2:
             assert isinstance(self.model, SpireNet) and isinstance(self.ema, SpireNet)
             assert isinstance(self.tokenizer, Tokenizer)
@@ -2766,7 +2827,7 @@ class Learner:
             before = Tokenizer(self.tokenizer.vocab, config_before(self.tokenizer.config), native=False).layout
             model_state = migrate_inputs2_weights(model_state, self.model, before, after)
             ema_state = migrate_inputs2_weights(ema_state, self.ema, before, after)
-            optimizer_state = migrate_inputs2_optimizer(optimizer_state, self.model, before, after, self.opt)
+            _opt_migrate(migrate_inputs2_optimizer, self.model, before, after, self.opt)
         if migrate_critic:
             assert isinstance(self.model, SpireNet) and isinstance(self.ema, SpireNet)
             if any(k.startswith("critic.") for k in model_state):
@@ -2776,84 +2837,107 @@ class Learner:
                 birth = tower_init_state(self.model)
                 for st in (model_state, ema_state):
                     assert all(torch.equal(st[k], v) for k, v in birth.items()), f"{path}: the tower is not at birth"
-                assert [bool(g.get("critic")) for g in optimizer_state["param_groups"]] == \
-                    [bool(g.get("critic")) for g in self.opt.param_groups], f"{path}: optimizer groups"
+                if optimizer_state is not None:
+                    assert [bool(g.get("critic")) for g in optimizer_state["param_groups"]] == \
+                        [bool(g.get("critic")) for g in self.opt.param_groups], f"{path}: optimizer groups"
             else:
                 model_state = migrate_critic_weights(model_state, self.model)
                 ema_state = migrate_critic_weights(ema_state, self.ema)
-                optimizer_state = migrate_critic_optimizer(optimizer_state, self.model, self.opt)
+                _opt_migrate(migrate_critic_optimizer, self.model, self.opt)
         if migrate_hlgauss:
             assert isinstance(self.model, SpireNet) and isinstance(self.ema, SpireNet)
             model_state = migrate_hlgauss_weights(model_state, self.model)
             ema_state = migrate_hlgauss_weights(ema_state, self.ema)
-            optimizer_state = migrate_hlgauss_optimizer(optimizer_state, self.model, self.opt)
+            _opt_migrate(migrate_hlgauss_optimizer, self.model, self.opt)
         if migrate_plan:
             from .plan_migration import migrate_plan_optimizer, migrate_plan_weights
             assert isinstance(self.model, SpireNet) and isinstance(self.ema, SpireNet)
             model_state = migrate_plan_weights(model_state, self.model)
             ema_state = migrate_plan_weights(ema_state, self.ema)
-            optimizer_state = migrate_plan_optimizer(optimizer_state, self.model, self.opt)
+            _opt_migrate(migrate_plan_optimizer, self.model, self.opt)
         elif migrate_structured_obs:
             from .structured_obs_migration import migrate_structured_obs_optimizer, migrate_structured_obs_weights
             assert isinstance(self.model, SpireNet) and isinstance(self.ema, SpireNet)
             model_state = migrate_structured_obs_weights(model_state, self.model)
             ema_state = migrate_structured_obs_weights(ema_state, self.ema)
-            optimizer_state = migrate_structured_obs_optimizer(optimizer_state, self.model, self.opt)
+            _opt_migrate(migrate_structured_obs_optimizer, self.model, self.opt)
         elif migrate_public_inputs_v2:
             from .migrate_public_inputs_v2 import migrate_public_inputs_v2_optimizer, migrate_public_inputs_v2_weights
             assert isinstance(self.model, SpireNet) and isinstance(self.ema, SpireNet)
             model_state = migrate_public_inputs_v2_weights(model_state, self.model)
             ema_state = migrate_public_inputs_v2_weights(ema_state, self.ema)
-            optimizer_state = migrate_public_inputs_v2_optimizer(optimizer_state, self.model, self.opt)
+            _opt_migrate(migrate_public_inputs_v2_optimizer, self.model, self.opt)
         elif migrate_random_ban_input:
             from .random_ban_migration import migrate_random_ban_optimizer, migrate_random_ban_weights
             assert isinstance(self.model, SpireNet) and isinstance(self.ema, SpireNet)
             model_state = migrate_random_ban_weights(model_state, self.model)
             ema_state = migrate_random_ban_weights(ema_state, self.ema)
-            optimizer_state = migrate_random_ban_optimizer(optimizer_state, self.model, self.opt)
+            _opt_migrate(migrate_random_ban_optimizer, self.model, self.opt)
         elif migrate_fool_mech:
             from .migrate_fool_mech import migrate_fool_mech_optimizer, migrate_fool_mech_weights
             assert isinstance(self.model, SpireNet) and isinstance(self.ema, SpireNet)
             model_state = migrate_fool_mech_weights(model_state, self.model)
             ema_state = migrate_fool_mech_weights(ema_state, self.ema)
-            optimizer_state = migrate_fool_mech_optimizer(optimizer_state, self.model, self.opt)
+            _opt_migrate(migrate_fool_mech_optimizer, self.model, self.opt)
         elif migrate_crystal_mech:
             from .migrate_crystal_mech import migrate_crystal_mech_optimizer, migrate_crystal_mech_weights
             assert isinstance(self.model, SpireNet) and isinstance(self.ema, SpireNet)
             model_state = migrate_crystal_mech_weights(model_state, self.model)
             ema_state = migrate_crystal_mech_weights(ema_state, self.ema)
-            optimizer_state = migrate_crystal_mech_optimizer(optimizer_state, self.model, self.opt)
+            _opt_migrate(migrate_crystal_mech_optimizer, self.model, self.opt)
         elif migrate_class_deck_mech:
             from .migrate_class_deck_mech import migrate_class_deck_mech_optimizer, migrate_class_deck_mech_weights
             assert isinstance(self.model, SpireNet) and isinstance(self.ema, SpireNet)
             model_state = migrate_class_deck_mech_weights(model_state, self.model)
             ema_state = migrate_class_deck_mech_weights(ema_state, self.ema)
-            optimizer_state = migrate_class_deck_mech_optimizer(optimizer_state, self.model, self.opt)
-        elif (not migrate_public_inputs_v2) and any(k.startswith("public_inputs_v2.") for k in model_state) and (
+            _opt_migrate(migrate_class_deck_mech_optimizer, self.model, self.opt)
+        elif migrate_strategy_mech:
+            from .migrate_strategy_mech import migrate_strategy_mech_optimizer, migrate_strategy_mech_weights
+            assert isinstance(self.model, SpireNet) and isinstance(self.ema, SpireNet)
+            model_state = migrate_strategy_mech_weights(model_state, self.model)
+            ema_state = migrate_strategy_mech_weights(ema_state, self.ema)
+            _opt_migrate(migrate_strategy_mech_optimizer, self.model, self.opt)
+        elif optimizer_state is not None and (not migrate_public_inputs_v2) and any(
+            k.startswith("public_inputs_v2.") for k in model_state
+        ) and (
             [bool(g.get("public_inputs_v2")) for g in optimizer_state["param_groups"]]
             != [bool(g.get("public_inputs_v2")) for g in self.opt.param_groups]
         ):
             from .migrate_public_inputs_v2 import repartition_public_inputs_v2_optimizer
             optimizer_state = repartition_public_inputs_v2_optimizer(optimizer_state, self.model, self.opt)
-        elif (not migrate_fool_mech) and any(k.startswith("fool_mech.") for k in model_state) and (
+        elif optimizer_state is not None and (not migrate_fool_mech) and any(
+            k.startswith("fool_mech.") for k in model_state
+        ) and (
             [bool(g.get("fool_mech")) for g in optimizer_state["param_groups"]]
             != [bool(g.get("fool_mech")) for g in self.opt.param_groups]
         ):
             from .migrate_public_inputs_v2 import repartition_public_inputs_v2_optimizer
             optimizer_state = repartition_public_inputs_v2_optimizer(optimizer_state, self.model, self.opt)
-        elif (not migrate_crystal_mech) and any(k.startswith("crystal_mech.") for k in model_state) and (
+        elif optimizer_state is not None and (not migrate_crystal_mech) and any(
+            k.startswith("crystal_mech.") for k in model_state
+        ) and (
             [bool(g.get("crystal_mech")) for g in optimizer_state["param_groups"]]
             != [bool(g.get("crystal_mech")) for g in self.opt.param_groups]
         ):
             from .migrate_public_inputs_v2 import repartition_public_inputs_v2_optimizer
             optimizer_state = repartition_public_inputs_v2_optimizer(optimizer_state, self.model, self.opt)
-        elif (not migrate_class_deck_mech) and any(k.startswith("class_deck_mech.") for k in model_state) and (
+        elif optimizer_state is not None and (not migrate_class_deck_mech) and any(
+            k.startswith("class_deck_mech.") for k in model_state
+        ) and (
             [bool(g.get("class_deck_mech")) for g in optimizer_state["param_groups"]]
             != [bool(g.get("class_deck_mech")) for g in self.opt.param_groups]
         ):
             from .migrate_public_inputs_v2 import repartition_public_inputs_v2_optimizer
             optimizer_state = repartition_public_inputs_v2_optimizer(optimizer_state, self.model, self.opt)
-        elif (not migrate_plan) and allow_config_change and (
+        elif optimizer_state is not None and (not migrate_strategy_mech) and any(
+            k.startswith("strategy_mech.") for k in model_state
+        ) and (
+            [bool(g.get("strategy_mech")) for g in optimizer_state["param_groups"]]
+            != [bool(g.get("strategy_mech")) for g in self.opt.param_groups]
+        ):
+            from .migrate_strategy_mech import migrate_strategy_mech_optimizer
+            _opt_migrate(migrate_strategy_mech_optimizer, self.model, self.opt)
+        elif optimizer_state is not None and (not migrate_plan) and allow_config_change and (
             len(optimizer_state["param_groups"]) != len(self.opt.param_groups)
             or [bool(g.get("plan")) for g in optimizer_state["param_groups"]]
             != [bool(g.get("plan")) for g in self.opt.param_groups]
@@ -2874,15 +2958,19 @@ class Learner:
                 optimizer_state = repartition_plan_optimizer(optimizer_state, self.model, self.opt)
         self.model.load_state_dict(model_state)
         self.ema.load_state_dict(ema_state)
-        cuda_opt = self.device.type == "cuda"
-        if any(g.get("fused") != cuda_opt for g in optimizer_state["param_groups"]):
-            optimizer_state = {
-                **optimizer_state,
-                "param_groups": [{**g, "fused": cuda_opt} for g in optimizer_state["param_groups"]],
-            }
-        self.opt.load_state_dict(optimizer_state)
-        c = ck["counters"]
-        self.version, self.updates, self.samples_seen = int(c["version"]), int(c["updates"]), int(c["samples_seen"])
+        if optimizer_state is not None:
+            cuda_opt = self.device.type == "cuda"
+            if any(g.get("fused") != cuda_opt for g in optimizer_state["param_groups"]):
+                optimizer_state = {
+                    **optimizer_state,
+                    "param_groups": [{**g, "fused": cuda_opt} for g in optimizer_state["param_groups"]],
+                }
+            self.opt.load_state_dict(optimizer_state)
+        c = ck.get("counters") or {}
+        self.version = int(c.get("version", 0))
+        self.updates = int(c.get("updates", 0))
+        self.samples_seen = int(c.get("samples_seen", 0))
+        self._warmup_start_update = self.updates
         self._updates_offset = self.updates - self.version
         resumed_lr = lr_at(self.cfg, self.updates)
         for g in self.opt.param_groups:
@@ -2896,6 +2984,8 @@ class Learner:
                 g["lr_mult"] = float(self.cfg.crystal_mech_lr_mult)
             if g.get("class_deck_mech"):
                 g["lr_mult"] = float(self.cfg.class_deck_mech_lr_mult)
+            if g.get("strategy_mech"):
+                g["lr_mult"] = float(self.cfg.strategy_mech_lr_mult)
             if not g.get("critic"):
                 g["lr"] = float(resumed_lr * g.get("lr_mult", 1.0))
         if self.cfg.plans.hold_on:
@@ -2954,18 +3044,22 @@ class Learner:
             cc = c["critic"]
             self.critic_first, self.switched_at = cc["first_update"], cc["switched_at"]
             self._switch_window = [list(map(float, r)) for r in cc["window"]]
-        self.ret_moments.load(ck["ret_moments"])
-        rng = ck["rng"]
-        torch.set_rng_state(rng["torch"])
-        if "cuda" in rng and torch.cuda.is_available():
-            saved_cuda = list(rng["cuda"])
-            n_dev = torch.cuda.device_count()
-            if len(saved_cuda) == n_dev:
-                torch.cuda.set_rng_state_all(saved_cuda)
-            elif saved_cuda:
-                for idx in range(n_dev):
-                    torch.cuda.set_rng_state(saved_cuda[idx % len(saved_cuda)], idx)
-        self.rng.bit_generator.state = rng["numpy"]
+        if ck.get("ret_moments") is not None:
+            self.ret_moments.load(ck["ret_moments"])
+        else:
+            self.ret_moments = RunningMoments()
+        rng = ck.get("rng")
+        if rng is not None:
+            torch.set_rng_state(rng["torch"])
+            if "cuda" in rng and torch.cuda.is_available():
+                saved_cuda = list(rng["cuda"])
+                n_dev = torch.cuda.device_count()
+                if len(saved_cuda) == n_dev:
+                    torch.cuda.set_rng_state_all(saved_cuda)
+                elif saved_cuda:
+                    for idx in range(n_dev):
+                        torch.cuda.set_rng_state(saved_cuda[idx % len(saved_cuda)], idx)
+            self.rng.bit_generator.state = rng["numpy"]
         if self.replica is not None:  # the replica is never saved: a copy of the loaded model
             self.replica.copy_from(self.model)
         return dict(ck.get("extra", {}))

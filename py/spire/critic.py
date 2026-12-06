@@ -233,12 +233,9 @@ def optimizer_groups(
     fool_mech_lr_mult: float = 1.0,
     crystal_mech_lr_mult: float = 1.0,
     class_deck_mech_lr_mult: float = 1.0,
+    strategy_mech_lr_mult: float = 1.0,
 ) -> list[dict[str, Any]]:
-    """AdamW groups of a critic network (notes/critic/contract.md 4.3): the trunk's groups are exactly
-    ``learner._param_groups`` of the network without the tower (same parameters, same order, same settings), then
-    the tower's decay / no-decay groups by the same rule, tagged ``critic: True`` with ``lr = critic_lr``,
-    followed by dedicated ``public_inputs_v2``, ``fool_mech``, ``crystal_mech``, and ``class_deck_mech``
-    decay / no-decay groups when present."""
+    """AdamW groups of a critic network: unchanged trunk/tower groups plus dedicated mechanism groups."""
     tower = getattr(net, "critic")
     assert isinstance(tower, CriticTower), "optimizer_groups needs a network with the critic tower"
     no_decay: set[int] = set()
@@ -251,6 +248,7 @@ def optimizer_groups(
     fm: list[nn.Parameter] = []
     cm: list[nn.Parameter] = []
     cdm: list[nn.Parameter] = []
+    sm: list[nn.Parameter] = []
     for name, p in net.named_parameters():
         if id(p) in mine:
             continue
@@ -262,6 +260,8 @@ def optimizer_groups(
             cm.append(p)
         elif name.startswith("class_deck_mech."):
             cdm.append(p)
+        elif name.startswith("strategy_mech."):
+            sm.append(p)
         else:
             trunk.append(p)
     assert public_inputs_v2_lr_mult == 1.0 or bool(pv2), (
@@ -275,6 +275,9 @@ def optimizer_groups(
     )
     assert class_deck_mech_lr_mult == 1.0 or bool(cdm), (
         f"ppo.class_deck_mech_lr_mult={class_deck_mech_lr_mult} requires model.class_deck_mech = True"
+    )
+    assert strategy_mech_lr_mult == 1.0 or bool(sm), (
+        f"ppo.strategy_mech_lr_mult={strategy_mech_lr_mult} requires model.strategy_mech = True"
     )
     crit = [{**g, "lr": critic_lr, "critic": True} for g in _groups(list(tower.parameters()), no_decay, weight_decay)]
     pv2_groups = [
@@ -293,7 +296,12 @@ def optimizer_groups(
         {**g, "lr_mult": float(class_deck_mech_lr_mult), "class_deck_mech": True}
         for g in _groups(cdm, no_decay, weight_decay)
     ]
-    return _groups(trunk, no_decay, weight_decay) + crit + pv2_groups + fm_groups + cm_groups + cdm_groups
+    sm_groups = [
+        {**g, "lr_mult": float(strategy_mech_lr_mult), "strategy_mech": True}
+        for g in _groups(sm, no_decay, weight_decay)
+    ]
+    return (_groups(trunk, no_decay, weight_decay) + crit + pv2_groups + fm_groups + cm_groups + cdm_groups
+            + sm_groups)
 
 
 def tower_parameters(net: nn.Module) -> set[int]:

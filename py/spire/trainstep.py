@@ -218,6 +218,7 @@ class MicroStepper:
                              if cfg.exploration_by_kind else None)
         self._uniform_kl = (torch.as_tensor(kind_coefficients(cfg.uniform_kl_by_kind), device=device)
                             if cfg.uniform_kl_by_kind else None)
+        self.policy_scale = torch.ones((), device=device)
         self.graphs = graphs
         self.autocast = autocast
         self.n_stages = n_stages
@@ -548,7 +549,7 @@ class MicroStepper:
         uniform_ce = logits.new_zeros(())
         if self._uniform_kl is not None and not self.distil:
             uniform_ce = (uniform_cross_entropy(logits, reference_probs)
-                          * self._uniform_kl[pi[:, 1]] * pmf).sum() / den[D_POL]
+                          * self._uniform_kl[pi[:, 1]] * pmf).sum() / den[D_POL] * self.policy_scale
         v = out["value"]
         ret = pf[:, C_RET]
         vw = pf[:, C_VALW] if self.ipw_value else pf[:, C_VALID]
