@@ -335,7 +335,13 @@ public sealed partial class ObsEncoder
         public int GenShivDiscPerPlay;   // discards per play for HiddenDaggers
         public bool IsStormOfSteel;
         public int HandConsumed;         // hand cards consumed if played before StormOfSteel/FiendFire/TheMoon (1 normally; 1 + discards for HiddenDaggers)
+        public int HandAccAmt;           // AccuracyPower amount if Accuracy in hand (gated by SPIREHOST_CALC_SHIV_BUFF=1)
+        public int HandPbAmt;            // PhantomBladesPower amount if PhantomBlades in hand (gated by SPIREHOST_CALC_SHIV_BUFF=1)
     }
+
+    private static readonly bool EnableHandShivBuffPreview =
+        Environment.GetEnvironmentVariable("SPIREHOST_CALC_SHIV_BUFF") == "1";
+    private readonly int[] _handShivAccDelta = new int[33], _handShivPbDelta = new int[33];
 
     private struct CalcShivProtoCache
     {
@@ -410,7 +416,9 @@ public sealed partial class ObsEncoder
         _kOnceShivG = new int[SchemaX1.CalcMaxItems],
         _kOnceShivGS = new int[SchemaX1.CalcMaxItems],
         _kOnceShivGigant = new int[SchemaX1.CalcMaxItems],
-        _kOnceShivVigor = new int[SchemaX1.CalcMaxItems];
+        _kOnceShivVigor = new int[SchemaX1.CalcMaxItems],
+        _kHandAcc = new int[SchemaX1.CalcMaxItems],
+        _kHandPb = new int[SchemaX1.CalcMaxItems];
     private readonly bool[] _kX = new bool[SchemaX1.CalcMaxItems], _kStarX = new bool[SchemaX1.CalcMaxItems],
         _kSkill = new bool[SchemaX1.CalcMaxItems], _kAttack = new bool[SchemaX1.CalcMaxItems],
         _kStorm = new bool[SchemaX1.CalcMaxItems], _kIsTainted = new bool[SchemaX1.CalcMaxItems],
@@ -2377,6 +2385,19 @@ public sealed partial class ObsEncoder
                 c.GenShivs = freeSlotsBase;
                 hasAnyShivCand = true;
             }
+            c.HandAccAmt = 0;
+            c.HandPbAmt = 0;
+            if (EnableHandShivBuffPreview)
+            {
+                if (card is Accuracy)
+                {
+                    c.HandAccAmt = Math.Max(0, card.DynamicVars["AccuracyPower"].IntValue);
+                }
+                else if (card is PhantomBlades)
+                {
+                    c.HandPbAmt = Math.Max(0, card.DynamicVars["PhantomBladesPower"].IntValue);
+                }
+            }
         }
         int endBlock = 0;
         int csFrostEff = Options.CalcBlockAndLethalGuards && shadowmeldAmt > 0 && consumingShadowOrder >= 0 && consumingShadowOrder < shadowmeldOrder
@@ -3814,6 +3835,9 @@ public sealed partial class ObsEncoder
         bool hasFiendFire = false;
         bool hasTheMoon = false;
         bool hasSelfLossAtk = false;
+        bool hasHandShivBuff = false;
+        int maxHandAccSum = 0;
+        int maxHandPbSum = 0;
         for (int i = 0; i < nCand; i++)
         {
             ref CalcCard c = ref _calcCards[i];
@@ -3836,6 +3860,12 @@ public sealed partial class ObsEncoder
             if (Options.CalcClassTruthMisc && c.SelfHpLoss > 0 && (c.Model is Hemokinesis || c.Model is Breakthrough))
             {
                 hasSelfLossAtk = true;
+            }
+            if (hasAnyShivCand && (c.HandAccAmt > 0 || c.HandPbAmt > 0))
+            {
+                hasHandShivBuff = true;
+                maxHandAccSum += c.HandAccAmt * Math.Max(1, c.ReplayMult + (replay.HasAny ? 1 : 0));
+                maxHandPbSum += c.HandPbAmt * Math.Max(1, c.ReplayMult + (replay.HasAny ? 1 : 0));
             }
         }
         bool useOnceDmg = onceDmg.Active;
@@ -4097,7 +4127,8 @@ public sealed partial class ObsEncoder
             genShivsArr[i] = gShivs;
             genShivDmgArr[i] = gShivDmg;
             bool anyOnceDelta = oG > 0 || oA > 0 || oGA > 0 || oS > 0 || oGS > 0 || onceShivGArr[i] > 0 || onceShivGSArr[i] > 0 || onceXPerGArr[i] > 0 || onceXPerAArr[i] > 0;
-            if (!(v > 0 || pbB > 0 || anyOnceDelta || (c.IsTheMoon && limits.MaxCards > 1 && gShivDmg > 0) || ((c.IsX || c.IsStarX) && aims && (peBase > 0 || onceXPerGArr[i] > 0 || onceXPerAArr[i] > 0))))
+            bool isHandBuffCand = hasHandShivBuff && (c.HandAccAmt > 0 || c.HandPbAmt > 0);
+            if (!(v > 0 || pbB > 0 || anyOnceDelta || isHandBuffCand || (c.IsTheMoon && limits.MaxCards > 1 && gShivDmg > 0) || ((c.IsX || c.IsStarX) && aims && (peBase > 0 || onceXPerGArr[i] > 0 || onceXPerAArr[i] > 0))))
             {
                 continue;
             }
@@ -4107,6 +4138,7 @@ public sealed partial class ObsEncoder
                 || hasStormOfSteel
                 || hasFiendFire
                 || hasTheMoon
+                || (hasHandShivBuff && (c.ShivKind != CalcShivKind.None || isHandBuffCand))
                 || (replayApplies && dupB > 0)
                 || (useOnceDmg && (anyOnceDelta || c.IsAttack || c.ShivKind != CalcShivKind.None))
                 || (hasSelfLossAtk && selfLoss > 0);
@@ -4138,6 +4170,10 @@ public sealed partial class ObsEncoder
             else
             {
                 capEst = (long)v + pbB + dupBonusArr[i] + Math.Max(Math.Max(oG, oA), Math.Max(oGA, Math.Max(oGS, onceShivGSArr[i])));
+                if (isHandBuffCand)
+                {
+                    capEst = Math.Max(capEst, (long)c.HandAccAmt * 4 + c.HandPbAmt);
+                }
             }
             _payKeys.Add(CalcKey(capEst, c.Pos));
         }
@@ -4183,6 +4219,8 @@ public sealed partial class ObsEncoder
             _kIsArrowDmg[k] = isArrowDmgArr[i];
             _kIsOstyDmg[k] = isOstyDmgArr[i];
             _kIsShivCard[k] = isShivCardArr[i];
+            _kHandAcc[k] = c.HandAccAmt;
+            _kHandPb[k] = c.HandPbAmt;
             _kOnceG[k] = onceGArr[i];
             _kOnceA[k] = onceAArr[i];
             _kOnceGA[k] = onceGAArr[i];
@@ -4206,12 +4244,37 @@ public sealed partial class ObsEncoder
             xPer[k] = varHits && aimsAt[i] ? per[i] * effReplay : 0;
             xDupPer[k] = replayApplies && varHits && aimsAt[i] ? per[i] : 0;
         }
+        if (hasHandShivBuff && _calcShivBase != null)
+        {
+            decimal sBase = _calcShivBase.DynamicVars.Damage.BaseValue;
+            int capAcc = Math.Min(32, maxHandAccSum);
+            int capPb = Math.Min(32, maxHandPbSum);
+            if (capAcc > 0)
+            {
+                int baseNoPb = CalcShivDamageRaw(player, enemy, _calcShivBase, sBase, subtractPb: pbLiveAmt);
+                _handShivAccDelta[0] = 0;
+                for (int a = 1; a <= capAcc; a++)
+                {
+                    _handShivAccDelta[a] = Math.Max(0, CalcShivDamageRaw(player, enemy, _calcShivBase, sBase + a, subtractPb: pbLiveAmt) - baseNoPb);
+                }
+            }
+            if (capPb > 0)
+            {
+                int baseWithPb = CalcShivDamageRaw(player, enemy, _calcShivBase, sBase, subtractPb: 0);
+                _handShivPbDelta[0] = 0;
+                for (int b = 1; b <= capPb; b++)
+                {
+                    _handShivPbDelta[b] = Math.Max(0, CalcShivDamageRaw(player, enemy, _calcShivBase, sBase + b, subtractPb: 0) - baseWithPb);
+                }
+            }
+        }
         CalcOnceBlockInfo noOnceBlk = default;
         return freeSum + CalcBest(nk, energy, stars, arrows, limits, xPer, xDupPer, nk, freePbBonus, dupStacks, shivMode,
             out _, out _, freeStretchBonus: 0, useStretchBonus: false,
             replay: in replay, onceBlk: in noOnceBlk, nonAtkOther: 0, ostySacMode: 0, hasParticleWall: false, hasSecondWind: false, out _,
             onceDmg: in onceDmg, chemXBonus: chemXBonus, hasFiendFire: hasFiendFire, hasTheMoon: hasTheMoon, hasSelfLossAtk: hasSelfLossAtk,
-            playerHp: playerHp, buffers: buffers, beatingRemCap: beatingRemCap, handCount: handCount, freeSlotsBase: freeSlotsBase);
+            playerHp: playerHp, buffers: buffers, beatingRemCap: beatingRemCap, handCount: handCount, freeSlotsBase: freeSlotsBase,
+            hasHandShivBuff: hasHandShivBuff);
     }
 
     private void CalcApplyEnergyWaiver(int m, int nk, int bit, int count, Span<bool> engWaived, ref int effCost)
@@ -4855,7 +4918,8 @@ public sealed partial class ObsEncoder
         int buffers = 0,
         int beatingRemCap = int.MaxValue,
         int handCount = 0,
-        int freeSlotsBase = 0)
+        int freeSlotsBase = 0,
+        bool hasHandShivBuff = false)
     {
         bool useOnceDmg = onceDmg.Active;
         bool useOnceBlk = onceBlk.Active;
@@ -5393,6 +5457,28 @@ public sealed partial class ObsEncoder
                 else
                 {
                     v += pb;
+                }
+                if (hasHandShivBuff && shivMode)
+                {
+                    int subAcc = 0, subPb = 0, totShivHits = 0;
+                    for (int k = 0; k < nk; k++)
+                    {
+                        if ((m & (1 << k)) == 0)
+                        {
+                            continue;
+                        }
+                        int kp = _kPlays[k] + (useCalc3Replay ? extraPlaysPerK[k] : 0);
+                        if (_kHandAcc[k] > 0) subAcc += _kHandAcc[k] * kp;
+                        if (_kHandPb[k] > 0) subPb += _kHandPb[k] * kp;
+                        if (_kIsShivCard[k]) totShivHits += kp;
+                        if (activeGenShivsPerK[k] > 0) totShivHits += activeGenShivsPerK[k];
+                        if (activeKtShivsPerK[k] > 0) totShivHits += activeKtShivsPerK[k];
+                    }
+                    if (totShivHits > 0)
+                    {
+                        if (subAcc > 0) v += totShivHits * _handShivAccDelta[Math.Min(subAcc, 32)];
+                        if (subPb > 0) v += _handShivPbDelta[Math.Min(subPb, 32)];
+                    }
                 }
             }
             if (v > best)

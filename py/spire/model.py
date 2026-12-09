@@ -52,6 +52,7 @@ from .fool_mech import FoolMechModule
 from .public_inputs_v2 import PublicInputsV2Module
 from .relic_mech import MechSlots, RelicMech, build_mech_shared, build_orb_type_table
 from .rules import removal_terms
+from .silent_shiv_v1 import SilentShivControlV1Module
 from .structured_obs import StructuredObsModule
 from .tactical_mech import TacticalMech
 from .vocab import Catalog
@@ -146,6 +147,8 @@ class ModelConfig:
     """Zero-init pure-Python Crystal Sphere geometric mechanism module (False = off, omitted from model_config_dict)."""
     class_deck_mech: bool = False
     """Zero-init pure-Python Class & Deck mechanism module (False = off, omitted from model_config_dict)."""
+    silent_shiv_v1: bool = False
+    """Zero-init pure-Python Silent Shiv Control v1 3-branch tactical & macro residual module."""
 
     def __post_init__(self) -> None:
         if isinstance(self.critic, Mapping):  # ModelConfig(**asdict(...)) round trip (checkpoints, kickstart)
@@ -169,6 +172,7 @@ class ModelConfig:
         assert isinstance(self.fool_mech, bool), f"fool_mech {self.fool_mech!r}: bool"
         assert isinstance(self.crystal_mech, bool), f"crystal_mech {self.crystal_mech!r}: bool"
         assert isinstance(self.class_deck_mech, bool), f"class_deck_mech {self.class_deck_mech!r}: bool"
+        assert isinstance(self.silent_shiv_v1, bool), f"silent_shiv_v1 {self.silent_shiv_v1!r}: bool"
 
     def to_dict(self) -> dict[str, Any]:
         return model_config_dict(self)
@@ -209,6 +213,8 @@ def model_config_dict(config: ModelConfig) -> dict[str, Any]:
         del d["crystal_mech"]
     if not config.class_deck_mech:
         del d["class_deck_mech"]
+    if not config.silent_shiv_v1:
+        del d["silent_shiv_v1"]
     return d
 
 
@@ -453,6 +459,7 @@ class SpireNet(nn.Module):
         self.fool_mech: FoolMechModule | None = None
         self.crystal_mech: CrystalMechModule | None = None
         self.class_deck_mech: ClassDeckMechModule | None = None
+        self.silent_shiv_v1: SilentShivControlV1Module | None = None
         self._ban_card_off, self._ban_card_rows = layout.regions["card"]
         if "card" in layout.static:
             self._ban_card_static_off, _, self._ban_card_levels = layout.static["card"]
@@ -610,6 +617,12 @@ class SpireNet(nn.Module):
         if config.class_deck_mech:
             with torch.random.fork_rng(devices=[]):
                 self.class_deck_mech = ClassDeckMechModule(layout, catalog, d, config.init_std)
+        # Zero-init pure-Python Silent Shiv Control v1 3-branch residual module:
+        # exact 0.0 Step-0 diff, zero RNG impact, static padded shapes (torch.compile & CUDA-graph safe).
+        if config.silent_shiv_v1:
+            with torch.random.fork_rng(devices=[]):
+                self.silent_shiv_v1 = SilentShivControlV1Module(layout, catalog, d)
+                self.silent_shiv_v1.reset_deterministic(config.init_std)
         # Dense character-vocab-id -> expert-slot mapping so REGENT (8) and SILENT (10) never collide on expert 7.
         n_char_rows = max(layout.regions["character"][1], max(1, config.char_experts))
         c2e = torch.arange(n_char_rows, dtype=torch.long).clamp(0, max(0, config.char_experts - 1))
@@ -668,6 +681,8 @@ class SpireNet(nn.Module):
             self.crystal_mech.reset_deterministic(self.config.init_std)
         if self.class_deck_mech is not None:
             self.class_deck_mech.reset_deterministic(self.config.init_std)
+        if self.silent_shiv_v1 is not None:
+            self.silent_shiv_v1.reset_deterministic(self.config.init_std)
 
     @property
     def n_params(self) -> int:
@@ -886,7 +901,7 @@ class SpireNet(nn.Module):
         tok_raw: Tensor | None = None
         kid_type_only: Tensor | None = None
         kid_raw: Tensor | None = None
-        if so is not None or pv2 is not None:
+        if so is not None or pv2 is not None or self.silent_shiv_v1 is not None:
             full_types = types.new_zeros(N + 2).index_copy(0, dest, types)
             full_raw = batch["raw"].new_zeros(N + 2, batch["raw"].shape[1]).index_copy(0, dest, batch["raw"])
             tok_types, kid_type_only = full_types[:BT], full_types[k0:v0]
@@ -930,6 +945,12 @@ class SpireNet(nn.Module):
             P_tok = pv2.apply_post_kid_tok(
                 P_tok, types, batch["raw"], dest, kid_type_only, kid_raw, R[k0:v0, 0], table, T, BT, B, N,
                 tok_types=tok_types, tok_raw=tok_raw,
+            )
+        if self.silent_shiv_v1 is not None:
+            assert kid_type_only is not None and kid_raw is not None
+            P_tok = self.silent_shiv_v1.apply_post_kid_tok(
+                P_tok, types, batch["raw"], dest, kid_type_only, kid_raw, R[k0:v0, 0],
+                T, BT, B, N, tok_types=tok_types, tok_raw=tok_raw, tok_owner=R[:BT, 0],
             )
 
         # 4. transformer over tokens
