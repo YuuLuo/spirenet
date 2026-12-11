@@ -28,7 +28,7 @@ public sealed partial class ObsEncoder
     //  SEATS 23-31: public combat history of the current turn / combat
     // =====================================================================================================
 
-    /// <summary>MelodyCmd.PlayedThisTurn(player, Wah/Cho/Ki) (Commands/MelodyCmd.cs:33), shown as symbols by NFoolCombatUi.</summary>
+    /// <summary>MelodyCmd.PlayedThisTurn(player, Wah/Cho/Ki) (Commands/MelodyCmd.cs:33; HasMelody on v0.115.0, see GameApiCompat), shown as symbols by NFoolCombatUi.</summary>
     private static int MelodyBits(Player p)
     {
         if (p.Character.Id.Entry != "FOOL")
@@ -36,15 +36,15 @@ public sealed partial class ObsEncoder
             return 0; // only the Fool's combat UI shows the melody; the history query is pointless for others
         }
         int bits = 0;
-        if (MelodyCmd.PlayedThisTurn(p, CardTag.Wah))
+        if (GameApiCompat.Melody(p, CardTag.Wah))
         {
             bits |= 1;
         }
-        if (MelodyCmd.PlayedThisTurn(p, CardTag.Cho))
+        if (GameApiCompat.Melody(p, CardTag.Cho))
         {
             bits |= 2;
         }
-        if (MelodyCmd.PlayedThisTurn(p, CardTag.Ki))
+        if (GameApiCompat.Melody(p, CardTag.Ki))
         {
             bits |= 4;
         }
